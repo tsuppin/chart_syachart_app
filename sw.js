@@ -1,4 +1,4 @@
-const CACHE_NAME = 'syachart-v4';
+const CACHE_NAME = 'syachart-v5';
 const ASSETS = [
   './',
   './index.html',

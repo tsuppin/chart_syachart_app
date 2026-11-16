@@ -300,13 +300,13 @@
   };
   // --- マグネット設定（下段の薄い方眼に合わせる） ---
   const MAGNET_GRID = 10;      // 吸い寄せる線の間隔（ワールド座標10px）
-  const MAGNET_RANGE = 14;     // 線から画面上でこの距離(px)以内だと吸い寄せられる（強力吸着）
+  const MAGNET_RANGE = 5;      // 線から画面上でこの距離(px)以内だと吸い寄せられる
   const MAGNET_STRENGTH = 1.0; // 吸い寄せの強さ（0〜1、1で線にぴったり吸着。小さいほど弱い）
-  // 線に近いほど強く吸い寄せ、1.0では確実に線へぴったり吸着（スナップ）
+  // 線の近くではぴったり吸着しつつ、マス目の間（細かい位置）にも自由に描けるよう上限を制限
   function magnetAxis(v, z) {
     const line = Math.round(v / MAGNET_GRID) * MAGNET_GRID;
     const dist = Math.abs(v - line);
-    const range = MAGNET_RANGE / z;
+    const range = Math.min(MAGNET_GRID * 0.35, MAGNET_RANGE / z);
     if (dist >= range) return v;
     if (MAGNET_STRENGTH >= 1.0) return line;
     return v + (line - v) * MAGNET_STRENGTH * (1 - dist / range);
@@ -662,7 +662,7 @@
   }
 
   // 線の半径に応じたスタンプ間隔（太さを変えても鉛筆の粒状感・濃さが自然になるよう調整）
-  const pencilStepFor = (radius) => Math.min(4.5, Math.max(1.2, radius * 0.42));
+  const pencilStepFor = (radius) => Math.min(4.5, Math.max(0.6, radius * 0.42));
   function stampDotScaled(c, dabs, dabScale, jitterScale, x, y, idx) {
     const h = ((idx * 2654435761) >>> 0);
     const v = h % dabs.VARIANTS;
@@ -1381,8 +1381,9 @@
     const d = drawing;
     d.client = { x: e.clientX, y: e.clientY };
     if (d.tool === 'pen') {
-      const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
-      const minDelta = 0.9 / d.baseZ; // 拡大率に合わせて画面上0.9px未満の微小な手ブレ・重複点を間引く
+      const coalesced = e.getCoalescedEvents ? e.getCoalescedEvents() : null;
+      const events = coalesced && coalesced.length ? coalesced : [e];
+      const minDelta = 0.4 / d.baseZ; // 拡大率に合わせて画面上0.4px未満の微小な重複点だけ間引く
       for (const ev of events) {
         const p = getWorldPos(ev, d.rect);
         const last = d.pts[d.pts.length - 1];
@@ -1538,6 +1539,14 @@
     snapBtn.onclick = () => {
       state.snap = !state.snap;
       snapBtn.classList.toggle('active', state.snap);
+    };
+  }
+  // 方眼マグネット吸着切替（細かい位置に図形を描く時はオフにできる）
+  const magnetBtn = $('magnetBtn');
+  if (magnetBtn) {
+    magnetBtn.onclick = () => {
+      state.magnet = !state.magnet;
+      magnetBtn.classList.toggle('active', state.magnet);
     };
   }
 
