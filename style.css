@@ -124,6 +124,12 @@ html, body {
   display: inline-block; border-radius: 50%; background: #ffffff;
   border: 1px solid rgba(255, 255, 255, .25); flex-shrink: 0;
 }
+.text-size-icon {
+  display: inline-flex; align-items: center; justify-content: center;
+  line-height: 1; font-weight: 700; color: #ffffff;
+  text-shadow: 0 0 1.5px rgba(255, 255, 255, .45);
+  flex-shrink: 0;
+}
 
 /* 2段目：アクションボタン群 */
 .action-group { display: flex; align-items: center; gap: 7px; }

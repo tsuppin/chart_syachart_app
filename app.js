@@ -293,6 +293,7 @@
     tool: 'pen',
     color: '#ffffff',
     size: 8, // デフォルトの線の太さ（従来の4pxから2倍の8px）
+    textSize: 24, // デフォルトの文字サイズ（画面上px）
     alpha: 0.85, // えんぴつ風の質感は残しつつ、しっかり見やすい濃さに
     snap: false, // スナップ（PCのShiftキーと同じ：直線45度・正方形）
     magnet: true, // マグネット（方眼の線に吸い寄せる・常にオン）
@@ -426,7 +427,7 @@
     if (textEdit) {
       const sx = pan.x + textEdit.p.x * pan.z, sy = pan.y + textEdit.p.y * pan.z;
       textEdit.input.style.left = (sx - 3) + 'px';
-      textEdit.input.style.top = (sy - TEXT_SIZE * 0.625 - 1) + 'px';
+      textEdit.input.style.top = (sy - textEdit.fontSize * 0.625 - 1) + 'px';
     }
     drawPaperGrid();
     renderAllStrokes();
@@ -742,8 +743,6 @@
   }
 
   const FONT_FAMILY = '"Segoe UI", "Yu Gothic UI", "Meiryo", "Noto Sans JP", sans-serif';
-  const TEXT_SIZE = 24; // 描画時の画面上での文字サイズ（px）
-  const TEXT_FONT = `${TEXT_SIZE}px ${FONT_FAMILY}`;
 
   // 保存済みストロークを現在の表示領域(renderedView)へくっきり描画
   function renderStrokeToViewport(s) {
@@ -1116,16 +1115,18 @@
     input.id = 'textInput';
     input.autocomplete = 'off';
     input.enterKeyHint = 'done';
-    input.style.fontSize = TEXT_SIZE + 'px';
+    const fs = state.textSize;
+    const textFont = `${fs}px ${FONT_FAMILY}`;
+    input.style.fontSize = fs + 'px';
     input.style.color = pencilColorCss(state.color);
     input.style.opacity = String(Math.min(1, state.alpha + 0.1));
     const maxLeft = Math.max(4, (viewW || wrap.clientWidth) - 64);
-    const maxTop = Math.max(4, (viewH || wrap.clientHeight) - TEXT_SIZE - 8);
+    const maxTop = Math.max(4, (viewH || wrap.clientHeight) - fs - 8);
     input.style.left = Math.min(maxLeft, Math.max(4, sx - 3)) + 'px';
-    input.style.top = Math.min(maxTop, Math.max(4, sy - TEXT_SIZE * 0.625 - 1)) + 'px';
+    input.style.top = Math.min(maxTop, Math.max(4, sy - fs * 0.625 - 1)) + 'px';
     const fit = () => {
-      measureCtx.font = TEXT_FONT;
-      input.style.width = Math.ceil(measureCtx.measureText(input.value || 'あ').width + TEXT_SIZE * 0.6) + 'px';
+      measureCtx.font = textFont;
+      input.style.width = Math.ceil(measureCtx.measureText(input.value || 'あ').width + fs * 0.6) + 'px';
     };
     fit();
     input.addEventListener('input', fit);
@@ -1142,7 +1143,7 @@
       }
     });
     layer.appendChild(input);
-    textEdit = { input, p, color: state.color, alpha: state.alpha, baseZ: pan.z, opened: performance.now() };
+    textEdit = { input, p, color: state.color, alpha: state.alpha, fontSize: fs, baseZ: pan.z, opened: performance.now() };
     input.focus({ preventScroll: true });
   }
   function commitText(cancel) {
@@ -1152,9 +1153,9 @@
     const text = t.input.value;
     t.input.remove();
     if (cancel || !text.trim()) return;
-    measureCtx.font = TEXT_FONT;
+    measureCtx.font = `${t.fontSize}px ${FONT_FAMILY}`;
     const screenW = measureCtx.measureText(text).width;
-    const worldFontSize = TEXT_SIZE / t.baseZ;
+    const worldFontSize = t.fontSize / t.baseZ;
     const worldW = screenW / t.baseZ;
     const entry = {
       tool: 'text',
@@ -1523,15 +1524,42 @@
       sizeHideTimer = setTimeout(() => sizeIndicator.classList.remove('visible'), 1200);
     }
   }
+  function stepFromList(list, current, dir) {
+    let idx = list.findIndex((v) => v >= current);
+    if (idx === -1) idx = list.length - 1;
+    return list[Math.min(list.length - 1, Math.max(0, idx + dir))];
+  }
   function stepStrokeSize(dir) {
-    let idx = STROKE_SIZES.findIndex((v) => v >= state.size);
-    if (idx === -1) idx = STROKE_SIZES.length - 1;
-    const nextIdx = Math.min(STROKE_SIZES.length - 1, Math.max(0, idx + dir));
-    state.size = STROKE_SIZES[nextIdx];
+    state.size = stepFromList(STROKE_SIZES, state.size, dir);
     syncSizeUI(true);
   }
   if (sizeDownBtn) sizeDownBtn.onclick = () => stepStrokeSize(-1);
   if (sizeUpBtn) sizeUpBtn.onclick = () => stepStrokeSize(1);
+
+  // --- 文字サイズ調整（－ / ＋ ボタン） ---
+  const TEXT_SIZES = [12, 14, 16, 20, 24, 28, 32, 40, 48, 64];
+  const textSizeDownBtn = $('textSizeDownBtn');
+  const textSizeUpBtn = $('textSizeUpBtn');
+  const textSizeIcon = $('textSizeIcon');
+  const textSizeVal = $('textSizeVal');
+
+  function syncTextSizeUI() {
+    const idx = TEXT_SIZES.indexOf(state.textSize);
+    if (textSizeDownBtn) textSizeDownBtn.disabled = idx <= 0;
+    if (textSizeUpBtn) textSizeUpBtn.disabled = idx >= TEXT_SIZES.length - 1;
+    if (textSizeVal) textSizeVal.textContent = `${state.textSize}px`;
+    if (textSizeIcon) {
+      const fs = Math.min(18, Math.max(10, Math.round(state.textSize * 0.45)));
+      textSizeIcon.style.fontSize = `${fs}px`;
+      textSizeIcon.style.color = state.color;
+    }
+  }
+  function stepTextSize(dir) {
+    state.textSize = stepFromList(TEXT_SIZES, state.textSize, dir);
+    syncTextSizeUI();
+  }
+  if (textSizeDownBtn) textSizeDownBtn.onclick = () => stepTextSize(-1);
+  if (textSizeUpBtn) textSizeUpBtn.onclick = () => stepTextSize(1);
 
   // 角度・正方形・正円スナップ切替（スマホでもShift相当の操作を可能に）
   const snapBtn = $('snapBtn');
@@ -1557,6 +1585,7 @@
     state.color = c;
     paletteEl.querySelectorAll('.swatch').forEach((s) => s.classList.toggle('selected', s.dataset.color === c));
     if (sizeDot) sizeDot.style.background = c;
+    if (textSizeIcon) textSizeIcon.style.color = c;
   }
   PALETTE.forEach((c) => {
     const s = document.createElement('span');
@@ -1569,6 +1598,7 @@
   });
   selectColor(state.color);
   syncSizeUI(false);
+  syncTextSizeUI();
 
   // 下段の方眼グリッド表示切替
   const paperGridBtn = $('paperGridBtn');
