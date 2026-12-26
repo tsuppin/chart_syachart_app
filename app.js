@@ -18,7 +18,7 @@
   const imageSelect = $('imageSelect');
   const zoomLabel = $('zoomLabel');
 
-  let images = [];          // { name, url }
+  let images = [];          // { name, url, key }
   let currentIndex = -1;
   const view = { scale: 1, x: 0, y: 0 };
   const pan = { x: 0, y: 0, z: 1 }; // 下段の移動量・拡大率
@@ -33,25 +33,26 @@
       (a.webkitRelativePath || a.name).localeCompare(b.webkitRelativePath || b.name, 'ja', { numeric: true }));
 
     let targetIndex = 0;
-    if (append && images.length) {
-      targetIndex = images.length;
-      files.forEach((f) => {
-        const name = f.webkitRelativePath || f.name;
-        const url = URL.createObjectURL(f);
-        const existIdx = images.findIndex((im) => im.name === name);
-        if (existIdx !== -1) {
-          URL.revokeObjectURL(images[existIdx].url);
-          images[existIdx].url = url;
-          if (files.length === 1) targetIndex = existIdx;
-        } else {
-          images.push({ name, url });
-        }
-      });
-      if (targetIndex >= images.length) targetIndex = images.length - 1;
-    } else {
+    // 同じ名前でもサイズ・更新日時が違えば別の画像として扱う（上書きで消さない）
+    const keyOf = (f) => `${f.webkitRelativePath || f.name}|${f.size}|${f.lastModified}`;
+    if (!append) {
       images.forEach((im) => URL.revokeObjectURL(im.url));
-      images = files.map((f) => ({ name: f.webkitRelativePath || f.name, url: URL.createObjectURL(f) }));
+      images = [];
     }
+    let firstTarget = -1;
+    files.forEach((f) => {
+      const key = keyOf(f);
+      let idx = images.findIndex((im) => im.key === key);
+      if (idx === -1) {
+        const base = f.webkitRelativePath || f.name;
+        let name = base;
+        for (let n = 2; images.some((im) => im.name === name); n++) name = `${base} (${n})`;
+        images.push({ name, key, url: URL.createObjectURL(f) });
+        idx = images.length - 1;
+      }
+      if (firstTarget === -1) firstTarget = idx;
+    });
+    if (append) targetIndex = firstTarget;
 
     imageSelect.innerHTML = '';
     images.forEach((im, i) => {
@@ -72,7 +73,7 @@
       dropHint.style.display = 'none';
       overlayImage.src = refImage.src;
       fitImage();
-      syncOverlay();
+      alignOverlayOnLoad();
     };
     refImage.onerror = () => {
       alert('画像の読み込みに失敗しました。');
@@ -86,12 +87,33 @@
     setLabel(zoomLabel, Math.round(view.scale * 100) + '%');
   }
   // 下段の重ね画像は上段とは連動させない（上段を動かしても下段の重ね画像は動かない）
-  // 画像を読み込んだ時・重ね表示をオンにした時だけ、その時点の上段の画角に合わせる
+  // 画像ごとに最初に重ねた時の位置を覚え、描いた線がある間はオン/オフしてもズレないようにする
   const overlayView = { scale: 1, x: 0, y: 0 };
   function syncOverlay() {
     Object.assign(overlayView, view);
     if (typeof syncOverlayView === 'function') syncOverlayView();
     else applyOverlay();
+  }
+  const overlaySaved = new Map(); // 画像key -> 重ね位置
+  const overlayShown = () => document.body.classList.contains('show-overlay');
+  const currentKey = () => (images[currentIndex] ? images[currentIndex].key : null);
+  // 重ね位置を決める：描いた線があり、この画像の位置を覚えていればそれを使う。なければ今の上段に合わせる
+  function alignOverlay() {
+    const key = currentKey();
+    if (key === null) return;
+    const saved = overlaySaved.get(key);
+    if (saved && hasVisibleStrokes()) {
+      Object.assign(overlayView, saved);
+      syncOverlayView();
+      return;
+    }
+    syncOverlay();
+    overlaySaved.set(key, { ...overlayView });
+    persistMeta();
+  }
+  function alignOverlayOnLoad() {
+    if (overlayShown() || overlaySaved.has(currentKey())) alignOverlay();
+    else syncOverlay();
   }
   function applyOverlay() {
     const ox = pan.x + overlayView.x * pan.z;
@@ -284,8 +306,9 @@
   const canvas = $('drawCanvas');
   const preview = $('previewCanvas');
   const gctx = paperGrid.getContext('2d');
-  const ctx = canvas.getContext('2d');
-  const pctx = preview.getContext('2d');
+  // 分割描画の間だけ裏のキャンバスに差し替える（withTarget）
+  let ctx = canvas.getContext('2d');
+  let pctx = preview.getContext('2d');
   // スマホは高DPRでメモリを圧迫するため最大2倍に制限
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
@@ -413,8 +436,11 @@
     }
   }
 
+  const viewMatches = () => renderedView.x === pan.x && renderedView.y === pan.y && renderedView.z === pan.z;
+
   function syncRenderedView() {
     if (drawing) return;
+    cancelRenderJob();
     if (wheelSyncTimer) { clearTimeout(wheelSyncTimer); wheelSyncTimer = 0; }
     if (panEndTimer) { clearTimeout(panEndTimer); panEndTimer = 0; }
     if (panRafId) { cancelAnimationFrame(panRafId); panRafId = 0; }
@@ -432,10 +458,63 @@
     drawPaperGrid();
     renderAllStrokes();
   }
+  // --- 分割描画：移動・拡大の後の描き直しを裏のキャンバスで少しずつ行い、完成したら差し替える ---
+  // （線が多くても操作が固まらない。完成までは拡大した今の絵を表示しておく）
+  const SLICE_MS = 12;
+  const backCanvas = document.createElement('canvas');
+  const backPreview = document.createElement('canvas');
+  let renderJob = null;
+  function cancelRenderJob() {
+    if (!renderJob) return;
+    cancelAnimationFrame(renderJob.raf);
+    renderJob = null;
+  }
+  function withTarget(job, fn) {
+    const c0 = ctx, p0 = pctx, v0 = { ...renderedView };
+    ctx = job.ctx; pctx = job.pctx;
+    Object.assign(renderedView, job.view);
+    try { fn(); } finally {
+      ctx = c0; pctx = p0;
+      Object.assign(renderedView, v0);
+    }
+  }
+  function startRenderJob(force = false) {
+    if (drawing || !viewW || !viewH) return;
+    force = force || !!renderJob; // 途中の描き直しがあれば、必ず最後までやり直す
+    cancelRenderJob();
+    applyPan();
+    if (viewMatches() && !force) { if (!panGesture) wrap.classList.remove('panning'); return; }
+    for (const c of [backCanvas, backPreview]) { c.width = canvas.width; c.height = canvas.height; } // 代入で中身も消える
+    renderJob = {
+      ctx: backCanvas.getContext('2d'), pctx: backPreview.getContext('2d'),
+      view: { x: pan.x, y: pan.y, z: pan.z }, i: firstVisibleIndex(), raf: 0,
+    };
+    stepRenderJob();
+  }
+  function stepRenderJob() {
+    const job = renderJob;
+    if (!job) return;
+    const until = performance.now() + SLICE_MS;
+    withTarget(job, () => {
+      while (job.i < histIndex && performance.now() < until) renderStrokeToViewport(undoStack[job.i++]);
+    });
+    if (job.i < histIndex) { job.raf = requestAnimationFrame(stepRenderJob); return; }
+    renderJob = null;
+    Object.assign(renderedView, job.view);
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.drawImage(backCanvas, 0, 0);
+    backCanvas.width = backCanvas.height = backPreview.width = backPreview.height = 0; // メモリ解放
+    drawPaperGrid();
+    applyPan();
+    if (!panGesture) wrap.classList.remove('panning');
+  }
+
   function scheduleWheelSync() {
     wrap.classList.add('panning');
     if (wheelSyncTimer) clearTimeout(wheelSyncTimer);
-    wheelSyncTimer = setTimeout(syncRenderedView, 120);
+    wheelSyncTimer = setTimeout(() => { wheelSyncTimer = 0; startRenderJob(); }, 120);
   }
 
   // 表示領域内の点 (cx, cy) を中心に拡大縮小
@@ -458,8 +537,10 @@
   }
 
   // キャンバスサイズ調整（表示領域ぴったりに合わせ、ベクター履歴からくっきり再描画）
+  let resizePending = false; // 描画中に届いたサイズ変更（描き終わったら反映）
   function resizeCanvas() {
-    if (drawing) return;
+    if (drawing) { resizePending = true; return; }
+    resizePending = false;
     const w = Math.max(1, wrap.clientWidth);
     const h = Math.max(1, wrap.clientHeight);
     if (w === viewW && h === viewH) { applyPan(); return; }
@@ -482,7 +563,7 @@
   // --- 履歴（Undo / Redo）：ベクターストロークを保持 ---
   const undoStack = [];
   let histIndex = 0;
-  const MAX_HISTORY = 300;
+  const MAX_HISTORY = 300; // 全消去より前の線を「元に戻す」用に残しておく手数
 
   function releaseStrokeResources(s) {
     if (s && s.bmp) {
@@ -493,42 +574,188 @@
   }
 
   function pushHistory(entry) {
-    for (let i = histIndex; i < undoStack.length; i++) {
-      releaseStrokeResources(undoStack[i]);
-    }
+    const removed = undoStack.slice(histIndex);
     undoStack.length = histIndex;
+    entry.id = nextStrokeId();
     undoStack.push(entry);
-    if (undoStack.length > MAX_HISTORY) {
-      releaseStrokeResources(undoStack.shift());
+    // 画面に見えている線は何本描いても捨てない。
+    // 十分に古い「全消去」で隠れた線だけを整理する
+    for (let i = undoStack.length - 1 - MAX_HISTORY; i >= 0; i--) {
+      if (undoStack[i].tool === 'clear') { removed.push(...undoStack.splice(0, i + 1)); break; }
     }
+    removed.forEach(releaseStrokeResources);
     histIndex = undoStack.length;
     updateHistoryButtons();
+    persistPush(entry, removed);
+    if (renderJob) startRenderJob();
+  }
+  function firstVisibleIndex() {
+    for (let i = histIndex - 1; i >= 0; i--) if (undoStack[i].tool === 'clear') return i + 1;
+    return 0;
   }
   function hasVisibleStrokes() {
-    for (let i = histIndex - 1; i >= 0; i--) {
-      return undoStack[i].tool !== 'clear';
-    }
-    return false;
+    return firstVisibleIndex() < histIndex;
+  }
+  // 1本ぶんの範囲だけを描き直す（元に戻すを軽くする）
+  const strokePadCss = (s) => (s.worldSize || s.worldFontSize || 0) * renderedView.z + 16;
+  function repaintAround(s) {
+    const rect = worldBoundsToDeviceRect(s.bounds, strokePadCss(s));
+    if (!rect) return;
+    const hits = undoStack.slice(firstVisibleIndex(), histIndex).filter((o) => {
+      const r = worldBoundsToDeviceRect(o.bounds, strokePadCss(o));
+      return r && r.x < rect.x + rect.w && r.x + r.w > rect.x && r.y < rect.y + rect.h && r.y + r.h > rect.y;
+    });
+    if (hits.length > 40) { startRenderJob(true); return; } // 線が密集している時は固まらないよう分割描画
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+    ctx.clearRect(rect.x, rect.y, rect.w, rect.h);
+    hits.forEach(renderStrokeToViewport);
+    ctx.restore();
   }
   function undo() {
-    if (drawing || histIndex <= 0) return;
+    if (drawing) return;
     commitText();
-    histIndex--;
-    renderAllStrokes();
+    if (histIndex <= 0) return;
+    const s = undoStack[--histIndex];
+    if (s.tool === 'clear' || !viewMatches()) syncRenderedView();
+    else if (renderJob) startRenderJob(true);
+    else repaintAround(s);
     updateHistoryButtons();
+    persistMeta();
   }
   function redo() {
-    if (drawing || histIndex >= undoStack.length) return;
-    commitText();
-    histIndex++;
-    renderAllStrokes();
+    if (drawing) return;
+    commitText(); // 入力中の文字が確定すると「やり直し」は無くなるので、先に確定してから判定する
+    if (histIndex >= undoStack.length) return;
+    const s = undoStack[histIndex++];
+    if (s.tool === 'clear' || !viewMatches()) syncRenderedView();
+    else if (renderJob) startRenderJob(true);
+    else renderStrokeToViewport(s);
     updateHistoryButtons();
+    persistMeta();
   }
   function updateHistoryButtons() {
     $('undoBtn').disabled = histIndex <= 0;
     const redoBtn = $('redoBtn');
     if (redoBtn) redoBtn.disabled = histIndex >= undoStack.length;
   }
+
+  // --- 自動保存（IndexedDB）：線を1本描くごとに保存し、次に開いた時に復元する ---
+  const DB_NAME = 'syachart', LOCK_NAME = 'syachart-autosave';
+  let db = null;
+  let persistReady = false;     // 復元が済み、保存できる状態
+  let pendingWrites = 0;
+  let saveFailed = false;
+  let lastStrokeId = 0;
+  function nextStrokeId() {
+    lastStrokeId = Math.max(lastStrokeId + 1, Date.now() * 1000);
+    return lastStrokeId;
+  }
+  function dbWrite(fn) {
+    if (!persistReady) return;
+    pendingWrites++;
+    const done = (ok) => { pendingWrites--; saveFailed = !ok; };
+    try {
+      const tx = db.transaction(['strokes', 'meta'], 'readwrite');
+      tx.oncomplete = () => done(true);
+      tx.onabort = (e) => { console.warn('自動保存に失敗', e.target.error || tx.error); done(false); };
+      fn(tx.objectStore('strokes'), tx.objectStore('meta'));
+    } catch (err) { console.warn('自動保存に失敗', err); done(false); }
+  }
+  // headId：今見えている最後の線。これより後ろは「やり直し」用
+  const putMeta = (meta) => meta.put({
+    headId: histIndex > 0 ? undoStack[histIndex - 1].id : 0,
+    overlay: [...overlaySaved],
+  }, 'state');
+  function persistMeta() { dbWrite((_, meta) => putMeta(meta)); }
+  function persistPush(entry, removed) {
+    if (!persistReady) return;
+    const { bmp, ...data } = entry;
+    dbWrite((strokes, meta) => {
+      removed.forEach((r) => strokes.delete(r.id));
+      if (!bmp) strokes.put(data);
+      putMeta(meta);
+    });
+    if (bmp) {
+      // 領域塗りは画像をPNGにしてから保存
+      pendingWrites++;
+      bmp.toBlob((blob) => {
+        pendingWrites--;
+        if (blob && undoStack.includes(entry)) dbWrite((strokes) => strokes.put({ ...data, blob }));
+      }, 'image/png');
+    }
+  }
+  const reqDone = (r) => new Promise((ok, ng) => { r.onsuccess = () => ok(r.result); r.onerror = () => ng(r.error); });
+  async function restoreDrawing() {
+    const open = indexedDB.open(DB_NAME, 1);
+    open.onupgradeneeded = () => {
+      open.result.createObjectStore('strokes', { keyPath: 'id' });
+      open.result.createObjectStore('meta');
+    };
+    db = await reqDone(open);
+    const tx = db.transaction(['strokes', 'meta']);
+    const [saved, meta] = await Promise.all([
+      reqDone(tx.objectStore('strokes').getAll()), reqDone(tx.objectStore('meta').get('state')),
+    ]);
+    const entries = [];
+    for (const { blob, ...s } of saved) {
+      if (s.tool === 'floodfill') {
+        try {
+          const img = await createImageBitmap(blob);
+          s.bmp = document.createElement('canvas');
+          s.bmp.width = img.width; s.bmp.height = img.height;
+          s.bmp.getContext('2d').drawImage(img, 0, 0);
+          img.close();
+        } catch (_) { continue; }
+      }
+      entries.push(s);
+    }
+    while (drawing) await new Promise((ok) => setTimeout(ok, 50));
+
+    const headId = meta ? meta.headId : 0;
+    const visible = entries.filter((s) => s.id <= headId);
+    const early = undoStack.slice(); // 復元が終わる前に描かれた線
+    const redoTail = early.length ? [] : entries.filter((s) => s.id > headId);
+    lastStrokeId = Math.max(lastStrokeId, ...entries.slice(-1).map((s) => s.id));
+    early.forEach((s) => { s.id = nextStrokeId(); });
+    undoStack.length = 0;
+    for (const s of visible) undoStack.push(s);
+    histIndex += visible.length;
+    for (const s of early) undoStack.push(s);
+    for (const s of redoTail) undoStack.push(s);
+    if (meta && meta.overlay) meta.overlay.forEach(([k, v]) => { if (!overlaySaved.has(k)) overlaySaved.set(k, v); });
+    persistReady = true;
+    if (early.length) {
+      const dropped = entries.filter((s) => s.id > headId);
+      early.forEach((s, i) => persistPush(s, i ? [] : dropped));
+    }
+    updateHistoryButtons();
+    if (entries.length && !textEdit) syncRenderedView();
+    else if (entries.length) renderAllStrokes();
+  }
+  function startAutosave() {
+    if (!window.indexedDB) return;
+    const run = () => restoreDrawing().catch((err) => console.warn('自動保存は使えません', err));
+    if (!navigator.locks) { run(); return; }
+    // 2つのタブで開いた時に絵が混ざらないよう、保存するのは先に開いた1つだけ
+    const ac = new AbortController();
+    const timer = setTimeout(() => ac.abort(), 3000);
+    navigator.locks.request(LOCK_NAME, { signal: ac.signal }, () => {
+      clearTimeout(timer);
+      return run().then(() => new Promise(() => {})); // ページを閉じるまで保持
+    }).catch(() => console.warn('別のタブで開いているため、このタブは自動保存されません'));
+  }
+  // 保存できていない線がある時だけ、離れる前に確認を出す
+  window.addEventListener('beforeunload', (e) => {
+    if (textEdit) commitText();
+    if (hasVisibleStrokes() && (!persistReady || pendingWrites > 0 || saveFailed)) {
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
 
   // ワールド座標の範囲 → 表示領域内のデバイスピクセル矩形
   function worldBoundsToDeviceRect(b, screenPadCss) {
@@ -925,7 +1152,7 @@
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = s.alpha;
-    ctx.drawImage(preview, rect.x, rect.y, rect.w, rect.h, rect.x, rect.y, rect.w, rect.h);
+    ctx.drawImage(pctx.canvas, rect.x, rect.y, rect.w, rect.h, rect.x, rect.y, rect.w, rect.h);
     ctx.restore();
     pctx.clearRect(rect.x, rect.y, rect.w, rect.h);
   }
@@ -938,11 +1165,7 @@
       pctx.clearRect(0, 0, preview.width, preview.height);
     }
     if (!viewW || !viewH || histIndex <= 0) return;
-    let startIdx = 0;
-    for (let i = histIndex - 1; i >= 0; i--) {
-      if (undoStack[i].tool === 'clear') { startIdx = i + 1; break; }
-    }
-    for (let i = startIdx; i < histIndex; i++) {
+    for (let i = firstVisibleIndex(); i < histIndex; i++) {
       renderStrokeToViewport(undoStack[i]);
     }
   }
@@ -1086,7 +1309,7 @@
       if (panEndTimer) clearTimeout(panEndTimer);
       panEndTimer = setTimeout(() => {
         panEndTimer = 0;
-        syncRenderedView();
+        startRenderJob();
       }, 50);
     }
     return true;
@@ -1099,6 +1322,7 @@
     pctx.clearRect(0, 0, preview.width, preview.height);
     preview.style.opacity = 1;
     drawing = null;
+    if (resizePending) requestResize();
   }
 
   // --- 文字ツール：タップした場所に入力欄を出し、確定したらキャンバスに描く ---
@@ -1120,13 +1344,18 @@
     input.style.fontSize = fs + 'px';
     input.style.color = pencilColorCss(state.color);
     input.style.opacity = String(Math.min(1, state.alpha + 0.1));
-    const maxLeft = Math.max(4, (viewW || wrap.clientWidth) - 64);
     const maxTop = Math.max(4, (viewH || wrap.clientHeight) - fs - 8);
-    input.style.left = Math.min(maxLeft, Math.max(4, sx - 3)) + 'px';
-    input.style.top = Math.min(maxTop, Math.max(4, sy - fs * 0.625 - 1)) + 'px';
+    const top = Math.min(maxTop, Math.max(4, sy - fs * 0.625 - 1));
+    input.style.top = top + 'px';
+    // 画面端では入力欄を内側へずらし、確定後の文字も同じ位置に描く
+    const pos = { x: p.x, y: (top + 1 + fs * 0.625 - pan.y) / pan.z };
     const fit = () => {
       measureCtx.font = textFont;
-      input.style.width = Math.ceil(measureCtx.measureText(input.value || 'あ').width + fs * 0.6) + 'px';
+      const w = Math.ceil(measureCtx.measureText(input.value || 'あ').width + fs * 0.6);
+      input.style.width = w + 'px';
+      const left = Math.max(4, Math.min((viewW || wrap.clientWidth) - Math.max(w, fs * 2) - 4, sx - 3));
+      input.style.left = left + 'px';
+      pos.x = (left + 3 - pan.x) / pan.z;
     };
     fit();
     input.addEventListener('input', fit);
@@ -1143,7 +1372,7 @@
       }
     });
     layer.appendChild(input);
-    textEdit = { input, p, color: state.color, alpha: state.alpha, fontSize: fs, baseZ: pan.z, opened: performance.now() };
+    textEdit = { input, p: pos, color: state.color, alpha: state.alpha, fontSize: fs, baseZ: pan.z, opened: performance.now() };
     input.focus({ preventScroll: true });
   }
   function commitText(cancel) {
@@ -1187,27 +1416,34 @@
   function boundsOverlap(a, b) {
     return a && b && a.minX <= b.maxX && a.maxX >= b.minX && a.minY <= b.maxY && a.maxY >= b.minY;
   }
+  // outer が inner を（枠線の太さ込みで）すっぽり囲んでいるか
+  function shapeEncloses(outer, inner) {
+    if (outer.tool !== 'rect' && outer.tool !== 'circle') return false;
+    const m = (outer.worldSize + inner.worldSize) / 2, b = inner.bounds;
+    const o = outer.tool === 'rect'
+      ? { tool: 'rect', x1: outer.bounds.minX + m, x2: outer.bounds.maxX - m, y1: outer.bounds.minY + m, y2: outer.bounds.maxY - m }
+      : { tool: 'circle', x1: outer.bounds.minX + m, x2: outer.bounds.maxX - m, y1: outer.bounds.minY + m, y2: outer.bounds.maxY - m };
+    if (o.x1 >= o.x2 || o.y1 >= o.y2) return false;
+    return [[b.minX, b.minY], [b.maxX, b.minY], [b.minX, b.maxY], [b.maxX, b.maxY]]
+      .every(([x, y]) => shapeContains(o, { x, y }));
+  }
   function fillAt(p) {
     commitText();
-    syncRenderedView();
-    let start = 0;
-    for (let i = histIndex - 1; i >= 0; i--) {
-      if (undoStack[i].tool === 'clear') { start = i + 1; break; }
-    }
+    syncRenderedView(); // 描いた直後の細い線には粒のすき間があり塗りが漏れるため、必ず描き直してから判定する
+    const start = firstVisibleIndex();
+    // タップ位置を含む図形のうち、描いた順ではなく一番小さい（内側の）ものを選ぶ
+    let s = null, area = Infinity;
     for (let i = histIndex - 1; i >= start; i--) {
-      const s = undoStack[i];
-      if ((s.tool !== 'rect' && s.tool !== 'circle') || !shapeContains(s, p)) continue;
-      // 図形を描いた後にその上から線や別図形が描き足されている場合は、分割領域ごとに塗れるよう領域塗りへ移行
-      let overlappedByStroke = false;
-      for (let j = i + 1; j < histIndex; j++) {
-        const later = undoStack[j];
-        if ((later.tool === 'pen' || later.tool === 'line' || later.tool === 'rect' || later.tool === 'circle') &&
-            boundsOverlap(s.bounds, later.bounds)) {
-          overlappedByStroke = true;
-          break;
-        }
-      }
-      if (overlappedByStroke) break;
+      const c = undoStack[i];
+      if ((c.tool !== 'rect' && c.tool !== 'circle') || !shapeContains(c, p)) continue;
+      const a = Math.abs((c.x2 - c.x1) * (c.y2 - c.y1));
+      if (a < area) { s = c; area = a; }
+    }
+    // 図形の中に別の線や図形がかかっている場合は、分割領域ごとに塗れるよう領域塗りにする
+    const crossed = s && undoStack.slice(start, histIndex).some((o) => o !== s &&
+      (o.tool === 'pen' || o.tool === 'line' || o.tool === 'rect' || o.tool === 'circle') &&
+      boundsOverlap(s.bounds, o.bounds) && !shapeEncloses(o, s));
+    if (s && !crossed) {
       const h = s.worldSize / 2; // 枠線の内側から塗る
       const x0 = Math.min(s.x1, s.x2) + h, x1 = Math.max(s.x1, s.x2) - h;
       const y0 = Math.min(s.y1, s.y2) + h, y1 = Math.max(s.y1, s.y2) - h;
@@ -1438,6 +1674,7 @@
     }
     preview.style.opacity = 1;
     drawing = null;
+    if (resizePending) requestResize();
 
     const worldSize = d.size / d.baseZ;
     if (d.tool === 'pen') {
@@ -1571,10 +1808,16 @@
   }
   // 方眼マグネット吸着切替（細かい位置に図形を描く時はオフにできる）
   const magnetBtn = $('magnetBtn');
+  // 吸着は方眼を表示している間だけ効くので、ボタンの見た目も合わせる
+  function syncMagnetUI() {
+    if (!magnetBtn) return;
+    magnetBtn.disabled = !state.showPaperGrid;
+    magnetBtn.classList.toggle('active', state.magnet && state.showPaperGrid);
+  }
   if (magnetBtn) {
     magnetBtn.onclick = () => {
       state.magnet = !state.magnet;
-      magnetBtn.classList.toggle('active', state.magnet);
+      syncMagnetUI();
     };
   }
 
@@ -1608,6 +1851,7 @@
       paperGridBtn.classList.toggle('active', state.showPaperGrid);
       wrap.classList.toggle('hide-grid', !state.showPaperGrid);
       drawPaperGrid();
+      syncMagnetUI();
     };
   }
 
@@ -1618,7 +1862,10 @@
     if (!hasVisibleStrokes()) return;
     if (!confirm('描いた内容をすべて消去しますか？')) return;
     pushHistory({ tool: 'clear' });
-    renderAllStrokes();
+    overlaySaved.clear();
+    if (overlayShown()) overlaySaved.set(currentKey(), { ...overlayView });
+    persistMeta();
+    syncRenderedView();
   };
 
   function save() {
@@ -1632,8 +1879,11 @@
     o.fillStyle = '#000';
     o.fillRect(0, 0, w, h);
     o.drawImage(canvas, 0, 0);
-    const base = images[currentIndex] ? images[currentIndex].name.split(/[\\/]/).pop().replace(/\.[^.]+$/, '') : 'drawing';
-    const filename = `${base}_trace_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.png`;
+    const base = images[currentIndex] ? images[currentIndex].name.split(/[\\/]/).pop().replace(/\.[^.]+(?= \(\d+\)$|$)/, '') : 'drawing';
+    const now = new Date(), p2 = (n) => String(n).padStart(2, '0'); // 端末の現地時刻
+    const stamp = [now.getFullYear(), p2(now.getMonth() + 1), p2(now.getDate()),
+      p2(now.getHours()), p2(now.getMinutes()), p2(now.getSeconds())].join('-');
+    const filename = `${base}_trace_${stamp}.png`;
     out.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
@@ -1667,7 +1917,7 @@
     const on = document.body.classList.toggle('show-overlay', force);
     overlayBtn.classList.toggle('active', on);
     if (opacityBtn) opacityBtn.disabled = !on;
-    if (on) syncOverlay(); // 重ねた時点の上段の画角に合わせる（以降は上段と連動しない）
+    if (on) alignOverlay(); // 初回は上段の画角に合わせ、描いた線がある間はその位置を保つ
   }
 
   overlayBtn.onclick = () => toggleOverlay();
@@ -1696,15 +1946,18 @@
   const splitter = $('splitter');
   const topPane = $('topPane');
   const appEl = $('app');
+  const sideBySide = window.matchMedia('(orientation: landscape) and (max-height: 500px)');
+  sideBySide.addEventListener('change', () => { topPane.style.flexBasis = ''; requestResize(); });
   splitter.addEventListener('pointerdown', (e) => {
     try { splitter.setPointerCapture(e.pointerId); } catch (_) {}
     splitter.classList.add('active');
     const move = (ev) => {
       const appRect = appEl.getBoundingClientRect();
-      const totalH = appRect.height || window.innerHeight || 1;
-      const relY = ev.clientY - appRect.top;
-      const clampedY = Math.min(totalH - 140, Math.max(80, relY));
-      const pct = Math.min(82, Math.max(15, (clampedY / totalH) * 100));
+      const side = sideBySide.matches; // スマホ横向きは左右に並ぶ
+      const total = (side ? appRect.width : appRect.height) || 1;
+      const rel = side ? ev.clientX - appRect.left : ev.clientY - appRect.top;
+      const clamped = Math.min(total - (side ? 240 : 140), Math.max(side ? 160 : 80, rel));
+      const pct = Math.min(82, Math.max(15, (clamped / total) * 100));
       topPane.style.flexBasis = pct.toFixed(2) + '%';
       requestResize();
     };
@@ -1720,6 +1973,12 @@
   });
 
   window.addEventListener('resize', requestResize);
+
+  // 上下の表示エリアに触れたら一覧・スライダーの選択を外し、ショートカットを効かせる
+  [viewer, wrap].forEach((el) => el.addEventListener('pointerdown', () => {
+    const a = document.activeElement;
+    if (a === imageSelect || a === gridSize) a.blur();
+  }));
 
   // ウィンドウのフォーカスが外れた際、押しっぱなし状態や残留ポインターをリセット
   const resetTransientInput = () => {
@@ -1738,12 +1997,18 @@
   };
   window.addEventListener('blur', resetTransientInput);
   document.addEventListener('visibilitychange', () => {
-    if (document.hidden) resetTransientInput();
+    if (document.hidden) {
+      commitText(); // 入力中の文字も保存しておく
+      resetTransientInput();
+    }
   });
 
   document.addEventListener('keydown', (e) => {
-    if (e.target.tagName === 'SELECT' || (e.target.tagName === 'INPUT' && e.target.type !== 'checkbox')) return;
+    const tag = e.target.tagName, type = e.target.type;
+    if (tag === 'INPUT' && type !== 'checkbox' && type !== 'range') return; // 文字入力中
     if (e.altKey) return;
+    // 一覧・スライダーの操作キーは邪魔しない（Ctrl+Z などは効かせる）
+    if ((tag === 'SELECT' || type === 'range') && !e.ctrlKey && !e.metaKey) return;
     const k = e.key.toLowerCase();
     if (e.ctrlKey || e.metaKey) {
       if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
@@ -1777,4 +2042,5 @@
   // 初期化
   resizeCanvas();
   updateHistoryButtons();
+  startAutosave();
 })();

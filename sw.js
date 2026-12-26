@@ -1,4 +1,5 @@
-const CACHE_NAME = 'syachart-v5';
+const CACHE_NAME = 'syachart-v6';
+const CACHE_PREFIX = 'syachart-';
 const ASSETS = [
   './',
   './index.html',
@@ -17,7 +18,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys().then((keys) =>
-      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+      Promise.all(keys.filter((k) => k.startsWith(CACHE_PREFIX) && k !== CACHE_NAME).map((k) => caches.delete(k)))
     ).then(() => self.clients.claim())
   );
 });
